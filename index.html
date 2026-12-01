@@ -2913,9 +2913,11 @@ function _prezzoVoceLive(scope, i) {
   // A livello progetto il peso e' il prezzo totale atteso; se non c'e',
   // quello che e' stato incassato fra acconto e saldo.
   if (scope === 'prjtot') {
-    var lst = parseFloat(v('f-prezzo-lst')) || 0;
-    if (lst > 0) return lst;
-    return (parseFloat(v('f-acconto')) || 0) + (parseFloat(v('f-saldo')) || 0);
+    // [v8.7] Stessa regola della contabilita': conta il prezzo pagato davvero.
+    return prezzoEffettivoProgetto({
+      Prezzo_Listino: v('f-prezzo-lst'), Acconto: v('f-acconto'),
+      Saldo: v('f-saldo'), Stato: v('f-stato')
+    });
   }
   var el = document.getElementById((scope === 'prev' ? 'pvp-' : 'vbcomp-') + i);
   if (el && el.value !== '') return parseFloat(el.value) || 0;
@@ -3081,7 +3083,7 @@ function _testoTotaleCompensi(scope, i) {
   var somma = comp.reduce(function(s, c){ return s + (parseFloat(c.importo) || 0); }, 0);
   var prezzo = _prezzoVoceLive(scope, i);
   if (somma > prezzo && prezzo > 0) {
-    return '<span class="cmp-over">Assegnati € '+somma.toFixed(2)+' su € '+prezzo.toFixed(2)+' — le quote verranno scalate in proporzione.</span>';
+    return '<span class="cmp-over">Assegnati € '+somma.toFixed(2)+' su € '+prezzo.toFixed(2)+' — Scoperto: lo Studio va a € -'+(somma - prezzo).toFixed(2)+'.</span>';
   }
   var resto = Math.max(0, prezzo - somma);
   return 'Assegnati € '+somma.toFixed(2)+' su € '+prezzo.toFixed(2)+' — allo Studio € '+resto.toFixed(2)+'.';
@@ -3489,14 +3491,20 @@ function _compensiValidi(vv) {
 // progetti gia' a sistema cambierebbe da sola.
 //
 // Dentro la quota di ogni voce:
-//   - con compensi espliciti -> a ciascuno la sua frazione del prezzo voce,
-//     il resto allo Studio. La somma dei compensi non puo' superare il prezzo
-//     della voce: se lo supera, si scala in proporzione invece di sforare.
+//   - con compensi espliciti -> i compensi sono EURO FISSI, non quote del
+//     listino [v8.7, 01/12/2026]. Ogni movimento ne paga la parte
+//     incassato / totaleProgetto; lo Studio prende il resto della voce. Se i
+//     compensi superano quanto pagato, lo Studio va in negativo: e' lo
+//     scoperto vero, non si scala piu' nessuno.
 //   - solo operatore -> tutta la quota a lui, come da sempre.
+//
+// totaleProgetto = prezzo effettivo netto del progetto (prezzoEffettivoProgetto
+// meno la provvigione). Se manca, vale la somma dei prezzi voce: e' il
+// comportamento di prima, usato quando il pagato coincide col listino.
 //
 // Ritorna null se nessuna voce partecipa: il chiamante ricade sulla logica
 // successiva (Assegnato_A, poi Studio).
-function allocaVoci(voci, incassato) {
+function allocaVoci(voci, incassato, totaleProgetto) {
   var arr = Array.isArray(voci) ? voci : [];
   var inc = parseFloat(incassato) || 0;
   if (inc < 0) inc = 0;
@@ -3510,11 +3518,22 @@ function allocaVoci(voci, incassato) {
   var totale = partecipanti.reduce(function(s, vv) { return s + _prezzoVoce(vv); }, 0);
   if (totale <= 0) return null;
 
+  var T = parseFloat(totaleProgetto) || 0;
+  if (T <= 0) T = totale;
+  var frazione = inc / T; // parte del progetto pagata da questo movimento
+
   var alloc = {};
   function add(nome, q) {
     if (!nome || !(q > 0)) return;
     if (alloc[nome] === undefined) alloc[nome] = 0;
     alloc[nome] += q;
+  }
+  // Lo Studio puo' andare in negativo: e' lo scoperto. Gli arrotondamenti
+  // sotto il centesimo non contano.
+  function addStudio(q) {
+    if (!(Math.abs(q) > 0.000001)) return;
+    if (alloc.TheLab === undefined) alloc.TheLab = 0;
+    alloc.TheLab += q;
   }
 
   partecipanti.forEach(function(vv) {
@@ -3527,17 +3546,13 @@ function allocaVoci(voci, incassato) {
       return;
     }
 
-    var sommaComp = comp.reduce(function(s, c) { return s + (parseFloat(c.importo) || 0); }, 0);
-    // Oltre il prezzo della voce non si distribuisce: si scalano le quote
-    // mantenendone le proporzioni reciproche.
-    var scala = sommaComp > prezzo ? (prezzo / sommaComp) : 1;
     var assegnato = 0;
     comp.forEach(function(c) {
-      var q = (parseFloat(c.importo) || 0) * scala / prezzo * quotaVoce;
+      var q = (parseFloat(c.importo) || 0) * frazione;
       assegnato += q;
       add(String(c.nome).trim(), q);
     });
-    add('TheLab', quotaVoce - assegnato);
+    addStudio(quotaVoce - assegnato);
   });
 
   return alloc;
@@ -3558,6 +3573,21 @@ function voceSingolo(servizio, progetto, compensi) {
     prezzo: prezzo,
     compensi: Array.isArray(compensi) ? compensi : []
   };
+}
+
+// [v8.7] Prezzo vero del progetto, quello su cui si pagano i compensi.
+// Progetto chiuso, o saldo gia' inserito: conta quanto e' stato pagato
+// (acconto + saldo), anche se e' sotto il listino. Progetto aperto con il solo
+// acconto: il listino e' la stima del totale, cosi' l'acconto non paga da solo
+// tutti i compensi.
+function prezzoEffettivoProgetto(p) {
+  var q = p || {};
+  var acc = parseFloat(q.Acconto) || 0;
+  var sal = parseFloat(q.Saldo) || 0;
+  var pagato = acc + sal;
+  var listino = parseFloat(q.Prezzo_Listino) || 0;
+  if (pagato > 0 && (q.Stato === 'CHIUSO' || sal > 0)) return pagato;
+  return listino > 0 ? Math.max(listino, pagato) : pagato;
 }
 
 // Assegnato_A si deriva dalle voci invece di essere compilato a mano: i nomi
@@ -3629,7 +3659,7 @@ function getEffectiveProjectDate(p, tipo) {
 // solo attribuita, e la logica storica a tre livelli lavora su cio' che resta.
 // I tecnici occasionali (proposta espansione §9.4) si innestano nello stesso
 // punto: un'altra deduzione prima di calcolare `netto`.
-function getRevenueAllocationsForProject(p, incassato, nomeVend, quotaVenditore) {
+function getRevenueAllocationsForProject(p, incassato, nomeVend, quotaVenditore, totaleNetto) {
   var alloc = {};
   teamMembers().forEach(function(m){ alloc[m] = 0; });
 
@@ -3647,7 +3677,7 @@ function getRevenueAllocationsForProject(p, incassato, nomeVend, quotaVenditore)
   // per tecnico sia il vecchio campo operatore, con la stessa regola sul
   // denominatore di prima. Ritorna null quando nessuna voce partecipa, e in
   // quel caso si scende ai due livelli storici qui sotto.
-  var perVoci = allocaVoci(p.Voci_Bundle, incassato);
+  var perVoci = allocaVoci(p.Voci_Bundle, incassato, totaleNetto);
   if (perVoci) {
     Object.keys(perVoci).forEach(function(nome){
       if (alloc[nome] === undefined) alloc[nome] = 0;
@@ -3705,6 +3735,9 @@ function buildMovimenti() {
     var tagAcc = ritagliaProvvigione(acc, residuoProv);
     residuoProv = tagAcc.residuoDopo;
     var tagSal = ritagliaProvvigione(sal, residuoProv);
+    // [v8.7] Il totale su cui si pagano i compensi e' il prezzo vero, al netto
+    // della provvigione: la provvigione e' un costo dello Studio.
+    var totNetto = prezzoEffettivoProgetto(p) - tagAcc.quotaVenditore - tagSal.quotaVenditore;
 
     if (acc > 0) {
       var dataAcc = getEffectiveProjectDate(p, 'ACCONTO');
@@ -3716,7 +3749,7 @@ function buildMovimenti() {
           projectCode: p.ProjectCode,
           tipo: 'ACCONTO',
           importo: acc,
-          allocazioni: getRevenueAllocationsForProject(p, acc, nomeVend, tagAcc.quotaVenditore),
+          allocazioni: getRevenueAllocationsForProject(p, acc, nomeVend, tagAcc.quotaVenditore, totNetto),
           prevCode: p.PreventivoCode_Origine || '',
           ID_Progetto: p.ID_Progetto
         });
@@ -3733,7 +3766,7 @@ function buildMovimenti() {
           projectCode: p.ProjectCode,
           tipo: 'SALDO',
           importo: sal,
-          allocazioni: getRevenueAllocationsForProject(p, sal, nomeVend, tagSal.quotaVenditore),
+          allocazioni: getRevenueAllocationsForProject(p, sal, nomeVend, tagSal.quotaVenditore, totNetto),
           prevCode: p.PreventivoCode_Origine || '',
           ID_Progetto: p.ID_Progetto
         });
@@ -3825,6 +3858,9 @@ function renderEntrate() {
     var memHtml = membri.length
       ? membri.map(function(op){ return '<span class="badge badge-slate" style="font-size:10px">'+escH(op)+'</span>'; }).join(' ')
       : '<span class="badge badge-gray" style="font-size:10px">Non assegnato</span>';
+    // [v8.7] Compensi oltre il pagato: lo Studio ci rimette, e si vede.
+    var scop = (m.allocazioni && m.allocazioni.TheLab < -0.009) ? m.allocazioni.TheLab : 0;
+    if (scop) memHtml += ' <span class="badge" style="font-size:10px;background:var(--red);color:#fff">Scoperto €'+Math.abs(scop).toFixed(2)+'</span>';
     var rowCls = m.tipo === 'ACCONTO' ? 'mov-row-acc' : 'mov-row-sal';
     var tipoBadge = m.tipo === 'ACCONTO' ? '<span class="badge badge-teal">Acconto</span>' : '<span class="badge badge-green">Saldo</span>';
     return '<tr class="'+rowCls+'">'

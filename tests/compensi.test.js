@@ -90,15 +90,15 @@ test('compensi: incasso parziale riduce tutti in proporzione', function() {
   assert.strictEqual(somma(a), 50);
 });
 
-test('compensi: somma superiore al prezzo voce viene scalata, mai sovra-allocata', function() {
+test('compensi: somma superiore al prezzo voce non si scala, lo Studio va in negativo', function() {
   var voci = [{ nome: 'Registrazione', prezzo: 100, compensi: [
     { nome: 'Luca', importo: 80 }, { nome: 'Mussi', importo: 80 }
   ] }];
   var a = M.allocaVoci(voci, 100);
-  assert.strictEqual(somma(a), 100, 'non si alloca piu' + ' dell incassato');
-  assert.strictEqual(r2(a.Luca), 50, 'scalati in proporzione fra loro');
-  assert.strictEqual(r2(a.Mussi), 50);
-  assert.strictEqual(a.TheLab || 0, 0);
+  assert.strictEqual(r2(a.Luca), 80, 'i compensi sono euro fissi');
+  assert.strictEqual(r2(a.Mussi), 80);
+  assert.strictEqual(r2(a.TheLab), -60, 'lo scoperto resta visibile');
+  assert.strictEqual(somma(a), 100, 'il movimento torna comunque');
 });
 
 test('compensi: voci miste, una con compensi e una con operatore', function() {
@@ -176,10 +176,89 @@ test('invariante: su una batteria di combinazioni la somma resta pari all incass
         var a = M.allocaVoci(voci, inc);
         var etichetta = 'p=' + p + ' i=' + i + ' inc=' + inc;
         assert.strictEqual(somma(a), r2(inc), etichetta + ': somma != incassato');
+        // [v8.7] Solo lo Studio puo' andare in negativo (scoperto).
         Object.keys(a).forEach(function(k) {
+          if (k === 'TheLab') return;
           assert.ok(a[k] >= 0, etichetta + ': quota negativa per ' + k);
         });
       });
     });
   });
+});
+
+// ── Prezzo effettivo: i compensi sono euro, non quote del listino (01/12/2026) ──
+
+test('caso Marco: listino 80, pagato 65, compensi 20+45 -> Studio 0', function() {
+  var prj = { Prezzo_Listino: 80, Acconto: 40, Saldo: 25, Stato: 'CHIUSO' };
+  var voci = [M.voceSingolo('Session', prj, [{ nome: 'Nicola', importo: 20 }, { nome: 'Mussi', importo: 45 }])];
+  var T = M.prezzoEffettivoProgetto(prj);
+  assert.strictEqual(T, 65);
+  var tot = {};
+  [40, 25].forEach(function(imp) {
+    var a = M.allocaVoci(voci, imp, T);
+    assert.strictEqual(somma(a), imp, 'ogni movimento allocato per intero');
+    Object.keys(a).forEach(function(k){ tot[k] = (tot[k] || 0) + a[k]; });
+  });
+  assert.strictEqual(r2(tot.Nicola), 20);
+  assert.strictEqual(r2(tot.Mussi), 45);
+  assert.strictEqual(r2(tot.TheLab || 0), 0);
+});
+
+test('caso Marco, acconto: le quote seguono la proporzione del pagato', function() {
+  var voci = [{ nome: 'Session', prezzo: 80, compensi: [{ nome: 'Nicola', importo: 20 }, { nome: 'Mussi', importo: 45 }] }];
+  var a = M.allocaVoci(voci, 40, 65);
+  assert.strictEqual(r2(a.Nicola), 12.31);
+  assert.strictEqual(r2(a.Mussi), 27.69);
+  assert.strictEqual(r2(a.TheLab || 0), 0);
+});
+
+test('pagato sotto i compensi: Studio negativo (scoperto)', function() {
+  var voci = [{ nome: 'Session', prezzo: 80, compensi: [{ nome: 'Nicola', importo: 20 }, { nome: 'Mussi', importo: 45 }] }];
+  var a = M.allocaVoci(voci, 60, 60);
+  assert.strictEqual(r2(a.Nicola), 20);
+  assert.strictEqual(r2(a.Mussi), 45);
+  assert.strictEqual(r2(a.TheLab), -5);
+  assert.strictEqual(somma(a), 60);
+});
+
+test('pagato sopra i compensi: il resto vero va allo Studio', function() {
+  var voci = [{ nome: 'Session', prezzo: 80, compensi: [{ nome: 'Nicola', importo: 20 }] }];
+  var a = M.allocaVoci(voci, 80, 80);
+  assert.strictEqual(r2(a.Nicola), 20);
+  assert.strictEqual(r2(a.TheLab), 60);
+});
+
+test('bundle scontato: lo sconto si divide fra le voci, i compensi restano fissi', function() {
+  var voci = [
+    { nome: 'Rec', prezzo: 100, compensi: [{ nome: 'Luca', importo: 20 }] },
+    { nome: 'Mix', prezzo: 100, compensi: [{ nome: 'Mussi', importo: 60 }] }
+  ];
+  var a = M.allocaVoci(voci, 160, 160);
+  assert.strictEqual(r2(a.Luca), 20);
+  assert.strictEqual(r2(a.Mussi), 60);
+  assert.strictEqual(r2(a.TheLab), 80, '(80-20) + (80-60)');
+  assert.strictEqual(somma(a), 160);
+});
+
+test('senza totale il comportamento resta quello di prima', function() {
+  var voci = [{ nome: 'A', prezzo: 100, compensi: [{ nome: 'Luca', importo: 30 }, { nome: 'Mussi', importo: 70 }] }];
+  var a = M.allocaVoci(voci, 50);
+  assert.strictEqual(r2(a.Luca), 15);
+  assert.strictEqual(r2(a.Mussi), 35);
+});
+
+test('prezzoEffettivoProgetto: chiuso -> pagato vero', function() {
+  assert.strictEqual(M.prezzoEffettivoProgetto({ Prezzo_Listino: 80, Acconto: 65, Saldo: 0, Stato: 'CHIUSO' }), 65);
+});
+
+test('prezzoEffettivoProgetto: saldo inserito -> pagato vero anche se aperto', function() {
+  assert.strictEqual(M.prezzoEffettivoProgetto({ Prezzo_Listino: 80, Acconto: 40, Saldo: 25, Stato: 'IN_LAVORAZIONE' }), 65);
+});
+
+test('prezzoEffettivoProgetto: aperto con solo acconto -> listino come stima', function() {
+  assert.strictEqual(M.prezzoEffettivoProgetto({ Prezzo_Listino: 80, Acconto: 40, Saldo: 0, Stato: 'IN_LAVORAZIONE' }), 80);
+});
+
+test('prezzoEffettivoProgetto: senza listino -> pagato', function() {
+  assert.strictEqual(M.prezzoEffettivoProgetto({ Prezzo_Listino: 0, Acconto: 40, Saldo: 0, Stato: 'IN_LAVORAZIONE' }), 40);
 });

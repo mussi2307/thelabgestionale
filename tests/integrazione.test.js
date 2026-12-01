@@ -334,14 +334,16 @@ test('compensi end-to-end: provvigione e compensi convivono senza sbilanciare', 
     assert.strictEqual(somma(m.allocazioni), m.importo,
       'movimento ' + m.tipo + ' sbilanciato');
     Object.keys(m.allocazioni).forEach(function(k) {
-      assert.ok(m.allocazioni[k] >= 0, 'quota negativa per ' + k);
+      if (k !== 'TheLab') assert.ok(m.allocazioni[k] >= 0, 'quota negativa per ' + k);
       tot[k] = (tot[k] || 0) + m.allocazioni[k];
     });
   });
+  // [v8.7] I compensi sono euro fissi: la provvigione e' un costo dello Studio.
   assert.strictEqual(Math.round(tot.Saso*100)/100, 20, 'provvigione al venditore');
-  assert.strictEqual(Math.round(tot.Luca*100)/100, 36, 'tecnico occasionale');
-  assert.strictEqual(Math.round(tot.Mussi*100)/100, 54);
+  assert.strictEqual(Math.round(tot.Luca*100)/100, 40, 'tecnico occasionale, compenso pieno');
+  assert.strictEqual(Math.round(tot.Mussi*100)/100, 60);
   assert.strictEqual(Math.round(tot.Cream*100)/100, 90);
+  assert.strictEqual(Math.round(tot.TheLab*100)/100, -10, 'la voce A vale 90 netti, i compensi 100');
   assert.strictEqual(somma(tot), 200, 'il totale studio resta 200');
 });
 
@@ -361,7 +363,9 @@ test('compensi end-to-end: il residuo di voce va allo Studio', function() {
 });
 
 test('compensi end-to-end: incasso parziale mantiene le proporzioni decise', function() {
-  App.setState(statoConTecnico([], [progettoConCompensi(100, 0)]));
+  // Progetto ancora aperto con il solo acconto: il listino e' la stima del totale.
+  var aperto = progettoConCompensi(100, 0); aperto.Stato = 'IN_LAVORAZIONE';
+  App.setState(statoConTecnico([], [aperto]));
   var tot = {};
   App.buildMovimenti().forEach(function(m) {
     Object.keys(m.allocazioni).forEach(function(k){ tot[k]=(tot[k]||0)+m.allocazioni[k]; });
@@ -438,4 +442,23 @@ test('un membro chiuso resta nello storico contabile', function() {
     Object.keys(m.allocazioni).forEach(function(k){ tot[k] = (tot[k]||0) + m.allocazioni[k]; });
   });
   assert.strictEqual(tot.Cream, 200, 'ma i suoi incassi passati restano attribuiti a lui');
+});
+
+test('caso Marco end-to-end: listino 80, pagato 40+25, compensi 20+45', function() {
+  var prj = {
+    ID_Progetto: 'p9', ProjectCode: 'PRJ-0009', NomeCliente: 'X', Servizio: 'Session',
+    Tipo: 'SINGOLO', ID_Preventivo_Origine: '',
+    Voci_Bundle: [{ nome: 'Session', prezzo: 80, compensi: [{ nome: 'Nicola', importo: 20 }, { nome: 'Mussi', importo: 45 }] }],
+    Acconto: 40, Data_Acconto: '2026-11-20', Saldo: 25, Data_Saldo: '2026-11-27',
+    Prezzo_Listino: 80, Stato: 'CHIUSO'
+  };
+  App.setState(statoBase([], [prj]));
+  var tot = {};
+  App.buildMovimenti().forEach(function(m) {
+    assert.strictEqual(somma(m.allocazioni), m.importo);
+    Object.keys(m.allocazioni).forEach(function(k){ tot[k]=(tot[k]||0)+m.allocazioni[k]; });
+  });
+  assert.strictEqual(Math.round(tot.Nicola*100)/100, 20);
+  assert.strictEqual(Math.round(tot.Mussi*100)/100, 45);
+  assert.strictEqual(Math.round((tot.TheLab||0)*100)/100, 0, 'niente soldi inventati allo Studio');
 });

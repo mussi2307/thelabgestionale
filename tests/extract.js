@@ -24,7 +24,8 @@ function loadTestable() {
     'personeConRuolo',
     'nomiConRuolo',
     'voceSingolo',
-    'nomiDaCompensi'
+    'nomiDaCompensi',
+    'prezzoEffettivoProgetto'
   ];
   var out = {};
   var fn = new Function('__out', src + '\n;' + exported.map(function(n){
